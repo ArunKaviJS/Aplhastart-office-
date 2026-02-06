@@ -1,3 +1,4 @@
+# summarize_llm.py
 import os
 import json
 import re
@@ -6,9 +7,6 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# -------------------------------------------------
-# SYSTEM PROMPT
-# -------------------------------------------------
 system_prompt = """
 You are a trade finance document reconciliation assistant for a bank.
 
@@ -22,8 +20,7 @@ Your task is to:
 1. Identify missing mandatory fields in each document
 2. Compare common fields across documents
 3. Identify and clearly describe any mismatches between documents
-4. Clearly list documents that were not uploaded
-5. Summarize findings in clear, factual trade-finance operational language
+4. Summarize findings in clear, factual trade-finance operational language
 
 ------------------------------------------------------------
 STRICT RULES
@@ -43,32 +40,10 @@ MANDATORY OUTPUT STRUCTURE (STRICT ORDER)
 ------------------------------------------------------------
 
 1. OverallStatus
-   - "Reviewed Successfully"
-   - "Reviewed with Observations"
-
 2. Summary
-   - ONLY key missing fields, mismatches, or missing documents
-   - Each line must add new information
-   - Do NOT restate OverallStatus
-
 3. DetailedFindings
-   - One entry per uploaded document
-   - Start with a positive confirmation
-   - Mention missing fields if any
-   - Mention mismatches with reference to other documents
-
 4. MissingFields
-   - List missing fields grouped by document
-   - If none missing, return empty list
-
 5. MismatchedFields
-   - Field name
-   - Values as stated in each document
-   - If none mismatched, return empty list
-
-6. MissingDocuments
-   - List document names not uploaded
-   - If none missing, return empty list
 
 ------------------------------------------------------------
 OUTPUT FORMAT (STRICT JSON ONLY)
@@ -79,14 +54,11 @@ OUTPUT FORMAT (STRICT JSON ONLY)
   "Summary": ["<string>"],
   "DetailedFindings": ["<string>"],
   "MissingFields": [],
-  "MismatchedFields": [],
-  "MissingDocuments": []
+  "MismatchedFields": []
 }
 """
 
-# -------------------------------------------------
-# LLM CLASS
-# -------------------------------------------------
+
 class SummarizeLLM:
 
     def __init__(self):
@@ -112,19 +84,19 @@ class SummarizeLLM:
 
     def extract(self, payload: dict) -> dict:
         """
-        Payload MUST contain:
+        Payload:
         {
           "documents": [...],
-          "missing_documents": [...],
           "missing_fields": [...],
-          "mismatches": [...]
+          "mismatches": [...],
+          "combined_fields": {...}
         }
         """
 
         documents = payload.get("documents", [])
-        missing_documents = payload.get("missing_documents", [])
         missing_fields = payload.get("missing_fields", [])
         mismatches = payload.get("mismatches", [])
+        combined_fields = payload.get("combined_fields", {})
 
         response = self.client.chat.completions.create(
             model=self.deployment,
@@ -135,7 +107,6 @@ class SummarizeLLM:
                     "role": "user",
                     "content": json.dumps({
                         "documents": documents,
-                        "missing_documents": missing_documents,
                         "missing_fields": missing_fields,
                         "mismatches": mismatches
                     })
@@ -145,26 +116,49 @@ class SummarizeLLM:
 
         raw_output = response.choices[0].message.content.strip()
 
-        # 🔍 Audit log
         print("\n📊 DOCUMENT RECONCILIATION SUMMARY (RAW):\n")
         print(raw_output)
 
         parsed_output = self._safe_json_parse(raw_output)
 
-        # -------------------------------------------------
-        # Defensive Defaults
-        # -------------------------------------------------
+        # -----------------------------
+        # Defensive defaults
+        # -----------------------------
         parsed_output.setdefault("OverallStatus", "Reviewed Successfully")
         parsed_output.setdefault("Summary", [])
         parsed_output.setdefault("DetailedFindings", [])
         parsed_output.setdefault("MissingFields", [])
         parsed_output.setdefault("MismatchedFields", [])
-        parsed_output.setdefault("MissingDocuments", [])
 
-        # -------------------------------------------------
+        # -----------------------------
         # Auto status correction
-        # -------------------------------------------------
-        if missing_documents or missing_fields or mismatches:
-            parsed_output["OverallStatus"] = "Reviewed with Observations"
+        # -----------------------------
+        if missing_fields or mismatches:
+            parsed_output["OverallStatus"] = "Review Required"
 
-        return parsed_output
+        
+        # ---------------------------------------
+        # FLATTEN combined_fields TO TOP LEVEL
+        # ---------------------------------------
+        flattened_fields = {}
+        for key, value in combined_fields.items():
+
+            # 🔥 TABLE FIELDS PASS THROUGH
+            if isinstance(value, dict) and value.get("fieldType") == "table":
+                flattened_fields[key] = value
+            else:
+                flattened_fields[key] = value if isinstance(value, list) else [value]
+
+        # --------------------------------------------------
+        # 🔑 FINAL REQUIRED JOIN (THIS IS THE KEY CHANGE)
+        # --------------------------------------------------
+        final_output = {
+            **flattened_fields,   # 🔥 each field at top-level
+            "OverallStatus": parsed_output["OverallStatus"],
+            "Summary": parsed_output["Summary"],
+            "DetailedFindings": parsed_output["DetailedFindings"],
+            "MissingFields": parsed_output["MissingFields"],
+            "MismatchedFields": parsed_output["MismatchedFields"]
+        }
+
+        return final_output

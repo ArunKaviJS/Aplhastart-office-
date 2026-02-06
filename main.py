@@ -1,5 +1,5 @@
+# main.py
 import os
-import time
 import traceback
 from typing import Dict, Any
 from trp import Document
@@ -14,25 +14,69 @@ from agent_and_subagents.certificate_of_origin_llm_extractor import CertificateO
 from agent_and_subagents.summarize_llm import SummarizeLLM
 
 from email_and_mongo.email_attachment_fetcher import fetch_unread_mbd_emirates_attachments
-from email_and_mongo.email_pdf_merger_uploader import merge_pdfs_unique_and_upload
 from email_and_mongo.mongo_trade_finance_store import store_trade_finance_result
+from email_and_mongo.email_pdf_merger_uploader import merge_pdfs_unique_and_upload
 
 load_dotenv()
-
-# -------------------------------------------------
-# Expected document types (NO LC)
-# -------------------------------------------------
-EXPECTED_DOCUMENT_TYPES = {
-    "AIR_WAYBILL": "Air Waybill",
-    "CERTIFICATE_OF_ORIGIN": "Certificate of Origin",
-    "COURIER_DISPATCH_ADVICE": "Courier Dispatch Advice",
-    "INVOICE": "Commercial Invoice"
-}
 
 bucket_name = "yc-retails-invoice"
 s3_folder = "uploads_trade_finance/"
 local_working_folder = "merged_output/"
+# -------------------------------------------------
+# FINAL REQUIRED OUTPUT FIELDS
+# -------------------------------------------------
+FINAL_REQUIRED_FIELDS = [
+    "Shipping Company",
+    "Consignee Name",
+    "Invoice Number",
+    "Invoice Date",
+    "Bill Of Lading Number",
+    "Product Code",
+    "Consignment Total",
+    "HAWB Number",
+    "DeclaredValueforcarriage",
+    "Shipment Date",
+    "Voyage Number",
+    "Destination"
+]
 
+EXPECTED_DOCUMENTS = {
+    "INVOICE": "Commercial / Proforma Invoice",
+    "AIR_WAYBILL": "Air Waybill",
+    "CERTIFICATE_OF_ORIGIN": "Certificate of Origin",
+    "COURIER_DISPATCH_ADVICE": "Courier Dispatch Advice"
+}
+
+def init_combined_output():
+    return {field: None for field in FINAL_REQUIRED_FIELDS}
+
+# -------------------------------------------------
+# GLOBAL FIELD SEARCH MAP
+# -------------------------------------------------
+FIELD_SEARCH_MAP = {
+    "Shipping Company": ["shipping_company", "vessel", "first_carrier"],
+    "Consignee Name": ["consignee_name", "consignee_company_name"],
+    "Invoice Number": ["invoice_number", "export_invoice_number"],
+    "Invoice Date": ["invoice_date", "export_invoice_date"],
+    "Bill Of Lading Number": [
+        "bill_of_lading_number",
+        "bill_of_lading_or_air_waybill_number",
+        "air_waybill_number"
+    ],
+    "Product Code": ["product_code", "Product Code"],
+    "Description of Goods": ["description_of_goods", "Description of Goods", "goods_description"],
+    "Unit Quantity": ["unit_quantity", "Unit Quantity"],
+    "Consignment Total": ["total_amount", "Consignment Total"],
+    "HAWB Number": ["hawb_number"],
+    "DeclaredValueforcarriage": ["DeclaredValueforcarriage", "DeclaredValueforcarriage"],
+    "Shipment Date": ["shipment_date", "Shipment Date", "date_of_departure", "flight_date"],
+    "Voyage Number": ["voyage_number", "voyage"],
+    "Destination": ["destination", "final_destination"]
+}
+
+# -------------------------------------------------
+# AWS TEXTRACT
+# -------------------------------------------------
 AWS_ACCESS_KEY = os.getenv("AWS_ACCESS_KEY")
 AWS_SECRET_KEY = os.getenv("AWS_SECRET_KEY")
 REGION = os.getenv("REGION", "ap-south-1")
@@ -44,9 +88,6 @@ textract_client = boto3.client(
     region_name=REGION
 )
 
-# -------------------------------------------------
-# Normalize Textract Output
-# -------------------------------------------------
 def normalize_textract_response(textract_output: Dict[str, Any]) -> Dict[str, Any]:
     doc = Document(textract_output)
     normalized = {"lines": []}
@@ -64,10 +105,6 @@ def normalize_textract_response(textract_output: Dict[str, Any]) -> Dict[str, An
 
     return normalized
 
-
-# -------------------------------------------------
-# Run Textract
-# -------------------------------------------------
 def run_textract_local(file_path: str) -> Dict[str, Any]:
     try:
         with open(file_path, "rb") as f:
@@ -77,100 +114,125 @@ def run_textract_local(file_path: str) -> Dict[str, Any]:
             Document={"Bytes": file_bytes},
             FeatureTypes=["TABLES"]
         )
-
         return normalize_textract_response(response)
-
     except Exception:
         traceback.print_exc()
         return {}
 
+# -------------------------------------------------
+# FIELD MERGE LOGIC
+# -------------------------------------------------
+def merge_all_sources(combined_output: dict, extracted_payloads: list):
+    for final_field, aliases in FIELD_SEARCH_MAP.items():
+
+        # 🔒 Skip fields that are no longer part of flat combined output
+        if final_field not in combined_output:
+            continue
+
+        if combined_output[final_field] is not None:
+            continue
+
+        for payload in extracted_payloads:
+            for key in aliases:
+                value = payload.get(key)
+                if value not in [None, "", []]:
+                    combined_output[final_field] = value
+                    break
+            if combined_output[final_field]:
+                break
+
+
+
+def convert_combined_fields_to_list(combined_fields: dict) -> dict:
+    """
+    Ensures every combined field value is stored as a list.
+    """
+    updated = {}
+    for key, value in combined_fields.items():
+        updated[key] = value if isinstance(value, list) else [value]
+    return updated
 
 # -------------------------------------------------
-# Main Pipeline
+# MAIN PIPELINE
 # -------------------------------------------------
 def main():
-    # --------------------------------------------
-    # Step 1: Fetch unread email attachments
-    # --------------------------------------------
     mail_data = fetch_unread_mbd_emirates_attachments()
     attachment_files = mail_data.get("files", [])
-
-    print("📂 attachment_files:", attachment_files)
 
     if not attachment_files:
         print("⚠️ No attachments found")
         return {}
 
-    # --------------------------------------------
-    # Step 2: Initialize
-    # --------------------------------------------
     classifier = DocumentTypeClassifier()
-    final_llm_results = []
-    uploaded_doc_types = set()
+    combined_trade_data = init_combined_output()
 
-    # --------------------------------------------
-    # Step 3: Process each attachment
-    # --------------------------------------------
+    documents = []
+    extracted_payloads = []
+    detected_doc_types = set()
+
     for file_path in attachment_files:
-        print(f"\n📄 Processing file: {file_path}")
-
         normalized_doc = run_textract_local(file_path)
         if not normalized_doc:
-            print("⚠️ Empty Textract output, skipping")
             continue
 
         doc_type = classifier.classify(normalized_doc)
-        print("📌 Detected doc_type:", doc_type)
-
-        # ✅ Track uploaded document types
-        if doc_type in EXPECTED_DOCUMENT_TYPES:
-            uploaded_doc_types.add(doc_type)
-
-        extracted_data = None
+        detected_doc_types.add(doc_type)
 
         if doc_type == "INVOICE":
-            extracted_data = InvoiceLLMExtractor().extract(normalized_doc)
+            data = InvoiceLLMExtractor().extract(normalized_doc)
+            # Preserve table separately
+            invoice_table = data.get("InvoiceProductDetails")
 
         elif doc_type == "COURIER_DISPATCH_ADVICE":
-            extracted_data = CourierDispatchAdviceLLMExtractor().extract(normalized_doc)
+            data = CourierDispatchAdviceLLMExtractor().extract(normalized_doc)
 
         elif doc_type == "AIR_WAYBILL":
-            extracted_data = AirWaybillLLMExtractor().extract(normalized_doc)
+            data = AirWaybillLLMExtractor().extract(normalized_doc)
 
         elif doc_type == "CERTIFICATE_OF_ORIGIN":
-            extracted_data = CertificateOfOriginLLMExtractor().extract(normalized_doc)
+            data = CertificateOfOriginLLMExtractor().extract(normalized_doc)
 
         else:
-            print("ℹ️ Unsupported document type, included for reference only")
+            continue
 
-        final_llm_results.append({
-            "file_name": os.path.basename(file_path),
-            "doc_type": doc_type,
-            "extracted_data": extracted_data
+        extracted_payloads.append(data)
+        documents.append({
+            "document_type": EXPECTED_DOCUMENTS.get(doc_type, doc_type),
+            "fields": data
         })
 
-    # --------------------------------------------
-    # Step 4: Identify Missing Documents (CODE-DRIVEN)
-    # --------------------------------------------
-    missing_documents = [
-        EXPECTED_DOCUMENT_TYPES[key]
-        for key in EXPECTED_DOCUMENT_TYPES
-        if key not in uploaded_doc_types
-    ]
+    merge_all_sources(combined_trade_data, extracted_payloads)
+    
+    combined_trade_data = convert_combined_fields_to_list(combined_trade_data)
 
-    print("❗ Missing Documents:", missing_documents)
 
-    # --------------------------------------------
-    # Step 5: Run Summary LLM (NO LC CHECK)
-    # --------------------------------------------
-    summarized_data = SummarizeLLM().extract({
-        "documents": final_llm_results,
-        "missing_documents": missing_documents
+    # -----------------------------
+    # CODE-DRIVEN MISSING FIELDS
+    # -----------------------------
+    missing_fields = []
+    for doc in documents:
+        for field, value in doc["fields"].items():
+            if value in [None, ""]:
+                missing_fields.append({
+                    "Document": doc["document_type"],
+                    "Field": field
+                })
+
+    mismatches = []  # LLM must NOT infer
+
+    # -----------------------------
+    # LLM SUMMARY (FINAL OUTPUT)
+    # -----------------------------
+    combined_trade_data["InvoiceProductDetails"] = invoice_table
+
+    final_output = SummarizeLLM().extract({
+        "documents": documents,
+        "missing_fields": missing_fields,
+        "mismatches": mismatches,
+        "combined_fields": combined_trade_data
     })
-
-    # --------------------------------------------
-    # Step 6: Merge PDFs & Upload to S3
-    # --------------------------------------------
+    
+    
     merge_result = merge_pdfs_unique_and_upload(
         attachments=attachment_files,
         folder_path=local_working_folder,
@@ -181,33 +243,31 @@ def main():
         aws_region=REGION
     )
 
-    # --------------------------------------------
-    # Step 7: Store in MongoDB
-    # --------------------------------------------
+    print("\n✅ MERGED PDF RESULT")
+    print(merge_result)
+
+    # -----------------------------
+    # 🔥 STORE IN MONGO
+    # -----------------------------
     mongo_id = store_trade_finance_result(
-        extracted_results=summarized_data,
+        extracted_results=final_output,
         object_url=merge_result["object_url"],
         filename=merge_result["filename"],
         original_s3_file=merge_result["s3_key"],
         email_text="Email subject: Alpha Star - Docs for Freight Forwarding"
     )
 
-    # --------------------------------------------
-    # Step 8: Final Output
-    # --------------------------------------------
-    return {
-        "documents_extracted": final_llm_results,
-        "summary": summarized_data,
-        "missing_documents": missing_documents,
-        "merged_pdf": merge_result,
-        "mongo_id": mongo_id
-    }
+    print(f"✅ Stored in MongoDB with ID: {mongo_id}")
 
+    return final_output
 
+# <<<<<<< HEAD
 
-# -------------------------------------------------
-# Execute
-# -------------------------------------------------
+# # -------------------------------------------------
+# # Execute
+# # -------------------------------------------------
+# =======
+# >>>>>>> 49f3a16 (finalised structure , added combined fields and seperate table)
 if __name__ == "__main__":
     final_results = main()
     print("\n🎯 FINAL PIPELINE OUTPUT")

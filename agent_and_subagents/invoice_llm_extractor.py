@@ -56,12 +56,30 @@ Required JSON Schema:
   "invoice_number": null,
   "invoice_date": null,
   "bill_of_lading_or_air_waybill_number": null,
+  
+  "InvoiceProductDetails": {
+  "fieldType": "table",
+  "items": [
+    {
+      "Product Code":null, 
+      "Description of Goods": null,
+      "Hs Code":null,
+      "Unit Quantity": null,
+      "Unit Type":null,
+      "Amount":null
+    }
+  ]
+}
+
   "method_of_dispatch": null,
   "type_of_shipment": null,
+  "Consignment Total":null,
+  "Bill Of Lading Number":null,
   "vessel": null,
   "voyage_number": null,
   "port_of_loading(Origin Airport)": null,
   "port_of_discharge(Destination Airport)": null,
+  "Destination":null,
   "date_of_departure": null,
   "final_destination": null
 }
