@@ -22,6 +22,8 @@ load_dotenv()
 bucket_name = "yc-retails-invoice"
 s3_folder = "uploads_trade_finance/"
 local_working_folder = "merged_output/"
+
+
 # -------------------------------------------------
 # FINAL REQUIRED OUTPUT FIELDS
 # -------------------------------------------------
@@ -156,8 +158,11 @@ def convert_combined_fields_to_list(combined_fields: dict) -> dict:
 # MAIN PIPELINE
 # -------------------------------------------------
 def main():
+    invoice_table = None
+
     mail_data = fetch_unread_mbd_emirates_attachments()
     attachment_files = mail_data.get("files", [])
+    print('attachments files',attachment_files)
 
     if not attachment_files:
         print("⚠️ No attachments found")
@@ -167,6 +172,8 @@ def main():
     combined_trade_data = init_combined_output()
 
     documents = []
+    
+    
     extracted_payloads = []
     detected_doc_types = set()
 
@@ -180,8 +187,10 @@ def main():
 
         if doc_type == "INVOICE":
             data = InvoiceLLMExtractor().extract(normalized_doc)
+            print('data',data)
             # Preserve table separately
             invoice_table = data.get("InvoiceProductDetails")
+            print('invoice table',invoice_table)
 
         elif doc_type == "COURIER_DISPATCH_ADVICE":
             data = CourierDispatchAdviceLLMExtractor().extract(normalized_doc)
@@ -200,10 +209,24 @@ def main():
             "document_type": EXPECTED_DOCUMENTS.get(doc_type, doc_type),
             "fields": data
         })
-
-    merge_all_sources(combined_trade_data, extracted_payloads)
+        
+    document_types = [doc["document_type"] for doc in documents]
     
+    print('type of documents',document_types)
+
+    
+    
+    expected_doc_names = set(EXPECTED_DOCUMENTS.values())
+    received_doc_names = set(document_types)
+
+    missing_documents = sorted(list(expected_doc_names - received_doc_names))
+
+    print("❗ Missing Documents:", missing_documents)
+    
+    #DETECT MISSING DOCUMENTS
+    merge_all_sources(combined_trade_data, extracted_payloads)
     combined_trade_data = convert_combined_fields_to_list(combined_trade_data)
+    print('Combined_trade_data',combined_trade_data)
 
 
     # -----------------------------
@@ -223,13 +246,15 @@ def main():
     # -----------------------------
     # LLM SUMMARY (FINAL OUTPUT)
     # -----------------------------
-    combined_trade_data["InvoiceProductDetails"] = invoice_table
+    if invoice_table:
+        combined_trade_data["InvoiceProductDetails"] = invoice_table
 
     final_output = SummarizeLLM().extract({
         "documents": documents,
         "missing_fields": missing_fields,
         "mismatches": mismatches,
-        "combined_fields": combined_trade_data
+        "combined_fields": combined_trade_data,
+        "missing_documents": missing_documents 
     })
     
     

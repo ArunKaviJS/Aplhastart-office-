@@ -97,6 +97,8 @@ class SummarizeLLM:
         missing_fields = payload.get("missing_fields", [])
         mismatches = payload.get("mismatches", [])
         combined_fields = payload.get("combined_fields", {})
+        missing_documents = payload.get("missing_documents", [])
+
 
         response = self.client.chat.completions.create(
             model=self.deployment,
@@ -158,7 +160,9 @@ class SummarizeLLM:
             "Summary": parsed_output["Summary"],
             "DetailedFindings": parsed_output["DetailedFindings"],
             "MissingFields": parsed_output["MissingFields"],
-            "MismatchedFields": parsed_output["MismatchedFields"]
+            "MismatchedFields": parsed_output["MismatchedFields"],
+            "MissingDocuments": missing_documents 
+            
         }
 
         return final_output
