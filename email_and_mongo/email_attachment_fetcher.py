@@ -38,12 +38,20 @@ def fetch_unread_mbd_emirates_attachments():
 
     if not email_ids:
         raise Exception("No unread emails found")
+    
+    # Take ONLY the latest unseen email
+    latest_email_id = email_ids[-1]
+
+    status, msg_data = mail.fetch(latest_email_id, "(RFC822)")
+    msg = email.message_from_bytes(msg_data[0][1])
+
 
     # Process newest first
     for email_id in reversed(email_ids):
         status, msg_data = mail.fetch(email_id, "(RFC822)")
         msg = email.message_from_bytes(msg_data[0][1])
 
+        # Decode subject safely
         # Decode subject safely
         subject = ""
         for part, enc in decode_header(msg.get("Subject", "")):
@@ -52,14 +60,15 @@ def fetch_unread_mbd_emirates_attachments():
             else:
                 subject += part
 
-        print(f"🔍 Checking subject: {subject}")
+        print(f"🔍 Latest unread subject: {subject}")
 
         if "alpha star - docs for freight forwarding" not in subject.lower():
-            continue
+            raise Exception(
+                f"Latest unread email subject did not match. Found: {subject}"
+            )
 
-        print(f"✅ Matched unread email: {subject}")
-
-        # Create unique folder
+        print(f"✅ Matched latest unread email: {subject}")
+                # Create unique folder
         unique_folder = f"mail_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
         os.makedirs(unique_folder, exist_ok=True)
 

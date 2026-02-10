@@ -5,7 +5,7 @@ from typing import Dict, Any
 from trp import Document
 import boto3
 from dotenv import load_dotenv
-
+import time
 from agent_and_subagents.document_type_classifier import DocumentTypeClassifier
 from agent_and_subagents.invoice_llm_extractor import InvoiceLLMExtractor
 from agent_and_subagents.courier_dispatch_advice import CourierDispatchAdviceLLMExtractor
@@ -294,6 +294,23 @@ def main():
 # =======
 # >>>>>>> 49f3a16 (finalised structure , added combined fields and seperate table)
 if __name__ == "__main__":
-    final_results = main()
-    print("\n🎯 FINAL PIPELINE OUTPUT")
-    print(final_results)
+    print("🚀 Starting live email processing service for APLHASTAR...")
+
+    while True:
+        try:
+            print("\n⏳ Checking for new unread email...")
+            final_results = main()
+
+            if final_results:
+                print("\n🎯 FINAL PIPELINE OUTPUT")
+                print(final_results)
+
+        except Exception as e:
+            # IMPORTANT: never let the loop die
+            print("⚠️ Error occurred:")
+            print(str(e))
+            traceback.print_exc()
+
+        # Wait before next poll
+        print("🕔 Sleeping for 5 seconds...\n")
+        time.sleep(5)
